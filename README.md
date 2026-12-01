@@ -4,6 +4,12 @@
 
 🌐 **Pruébala aquí:** [https://kuraizu.surge.sh](https://kuraizu.surge.sh)
 
+## Capturas
+
+| Escritorio | Ajustes | Móvil |
+|---|---|---|
+| ![Kuraizu en escritorio](docs/screenshots/home.jpg) | ![Ajustes de Kuraizu](docs/screenshots/settings.jpg) | ![Kuraizu en móvil](docs/screenshots/mobile.jpg) |
+
 ## ¿Qué es Kuraizu?
 
 Kuraizu es un lugar para chatear en salas con otras personas, pero con una idea diferente:
