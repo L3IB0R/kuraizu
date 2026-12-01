@@ -1,0 +1,29 @@
+{
+  "name": "kuraizu",
+  "description": "Red social P2P descentralizada, sin servidor central. Tus datos se quedan en tu dispositivo.",
+  "private": false,
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "author": "L3IB0R",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/L3IB0R/kuraizu.git"
+  },
+  "homepage": "https://kuraizu.surge.sh",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build && cp dist/index.html dist/200.html",
+    "preview": "vite preview",
+    "deploy": "npm run build && surge dist kuraizu.surge.sh"
+  },
+  "devDependencies": {
+    "typescript": "~7.0.2",
+    "vite": "^8.4.0"
+  },
+  "dependencies": {
+    "dexie": "^4.4.7",
+    "dexie-export-import": "^4.4.2",
+    "trystero": "^0.27.0"
+  }
+}
