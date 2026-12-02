@@ -59,6 +59,8 @@ async function normalizeImportedData() {
       ...s,
       maxUsers: 20,
       nombre: s.nombre || s.salaId,
+      createdAt: s.createdAt ?? s.lastJoinedAt ?? Date.now(),
+      kind: s.kind === "dm" ? "dm" : "normal",
     });
   }
 }

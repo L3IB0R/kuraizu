@@ -35,8 +35,12 @@ Por eso Kuraizu se siente como un chat, pero funciona de forma más directa entr
 - **Crear tu perfil**: nombre, foto, banner y bio.
 - **Entrar a salas**: únete por nombre/ID o crea una nueva al entrar.
 - **Chatear en tiempo real** con quienes estén conectados en la sala.
+- **Mensajes directos**: abre el perfil de alguien y pulsa “Mensaje directo”.
+- **Menciones**: escribe `@tu-placa` o `@tu-nombre`; se resaltan en el chat.
+- **Notificaciones**: avisos del navegador para menciones y mensajes directos (opcional).
 - **Ver perfiles** de otras personas haciendo clic en su nombre o avatar.
 - **Copiar enlace de sala** para invitar a alguien.
+- **Eliminar salas creadas** desde la lista de canales. La sala principal no se puede borrar.
 - **Personalizar la apariencia**: temas, tamaño de texto, reducir movimiento y fondo personalizado.
 - **Exportar/importar respaldo**: guarda tu perfil e identidad en un archivo JSON y restáuralo en otro dispositivo.
 
@@ -47,6 +51,8 @@ Por eso Kuraizu se siente como un chat, pero funciona de forma más directa entr
 3. Entra a una sala o crea una nueva con el botón **+**.
 4. Comparte el enlace de la sala con el botón de copiar.
 5. Chatea con las personas conectadas en ese momento.
+6. Haz clic en el avatar o nombre de alguien para ver su perfil y abrir un mensaje directo.
+7. Si quieres avisos de menciones y mensajes directos, actívalos en **Ajustes → Notificaciones**.
 
 ### Importante sobre el respaldo
 

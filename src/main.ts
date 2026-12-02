@@ -13,14 +13,17 @@ let selfUserId = "";
 let profile: Profile;
 let currentRoomId = "sala-general";
 let roomHandle: RoomHandle | null = null;
+let roomHandles = new Map<string, RoomHandle>();
 let peers = new Map<string, PeerPresence>();
+let peersByRoom = new Map<string, Map<string, PeerPresence>>();
+let unreadByRoom = new Map<string, number>();
 let messages: ChatMessage[] = [];
 let rooms: RoomRecord[] = [];
 let contacts: Contact[] = [];
 let logs: string[] = [];
 
 let showSettings = false;
-let settingsTab: "perfil" | "voz" | "apariencia" | "backup" = "perfil";
+let settingsTab: "perfil" | "voz" | "apariencia" | "notificaciones" | "backup" = "perfil";
 let showJoinDialog = false;
 let mobileNav = false;
 let mobileMembers = false;
@@ -28,6 +31,9 @@ let profileModalUserId: string | null = null;
 let typingUsers = new Map<string, { nombre: string; until: number }>();
 let lastTypingSentAt = 0;
 let newMsgSeparatorBeforeId: number | null = null;
+let joinSeq = 0;
+let selfUpdateInProgress = false;
+const invitedAt = new Map<string, number>();
 
 const SYSTEM = {
   DEFAULT_ROOM: "sala-general",
@@ -96,7 +102,97 @@ function slugRoom(name: string): string {
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 40) || "sala";
+    .slice(0, 40);
+}
+
+function hasRealName(name?: string): boolean {
+  const value = String(name || "").trim();
+  return !!value && value.toLowerCase() !== "anon";
+}
+
+function pickName(...names: (string | undefined)[]): string {
+  return names.find((name) => hasRealName(name)) || "Anon";
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isDmRoom(salaId: string): boolean {
+  return rooms.find((room) => room.salaId === salaId)?.kind === "dm";
+}
+
+function dmRoomId(placaA: string, placaB: string): string {
+  const a = slugRoom(placaA || "anon").slice(0, 12) || "anon";
+  const b = slugRoom(placaB || "anon").slice(0, 12) || "anon";
+  const [first, second] = [a, b].sort();
+  return `md-${first}-${second}`.slice(0, 70);
+}
+
+function updateUnreadBadges() {
+  document.querySelectorAll<HTMLElement>("[data-unread-room]").forEach((el) => {
+    const salaId = el.getAttribute("data-unread-room") || "";
+    const count = unreadByRoom.get(salaId) || 0;
+    el.textContent = count > 99 ? "99+" : count > 0 ? String(count) : "";
+    el.classList.toggle("has-unread", count > 0);
+  });
+}
+
+function updateUnreadTitle() {
+  const total = Array.from(unreadByRoom.values()).reduce((sum, count) => sum + count, 0);
+  document.title = total > 0 ? `(${total}) Kuraizu` : "Kuraizu";
+}
+
+function showToast(title: string, body: string, salaId: string) {
+  if (document.hidden) return;
+  document.querySelectorAll(".kz-toast").forEach((el) => el.remove());
+  const el = document.createElement("button");
+  el.type = "button";
+  el.className = "kz-toast";
+  const strong = document.createElement("strong");
+  strong.textContent = title;
+  const span = document.createElement("span");
+  span.textContent = body.slice(0, 140);
+  el.append(strong, span);
+  el.addEventListener("click", () => {
+    el.remove();
+    void joinSala(salaId);
+  });
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 6000);
+}
+
+function browserNotify(title: string, body: string, salaId: string) {
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  try {
+    const notification = new Notification(title, {
+      body: body.slice(0, 160),
+      icon: "/kuraizu.jpeg",
+      tag: `kuraizu-${salaId}`,
+    });
+    notification.onclick = () => {
+      window.focus();
+      void joinSala(salaId);
+      notification.close();
+    };
+  } catch {
+    // Some mobile browsers expose Notification but do not allow direct construction.
+  }
+}
+
+function isMentioned(text: string): boolean {
+  const aliases = [profile.placa, profile.nombre].filter((alias) => hasRealName(alias));
+  const lower = text.toLowerCase();
+  return aliases.some((alias) => {
+    const needle = `@${alias.toLowerCase()}`;
+    let index = lower.indexOf(needle);
+    while (index !== -1) {
+      const after = lower[index + needle.length] || "";
+      if (!/[a-z0-9_-]/i.test(after)) return true;
+      index = lower.indexOf(needle, index + 1);
+    }
+    return false;
+  });
 }
 
 function nextOverflowRoom(salaId: string): string {
@@ -125,7 +221,15 @@ function fmtDate(ts: number): string {
   return d.toLocaleDateString([], { day: "2-digit", month: "2-digit", year: "numeric" }) + " " + fmtTime(ts);
 }
 
-async function refreshRooms() { rooms = (await db.salas.toArray()).sort((a, b) => b.lastJoinedAt - a.lastJoinedAt); }
+async function refreshRooms() {
+  rooms = (await db.salas.toArray()).sort((a, b) => {
+    if (a.salaId === SYSTEM.DEFAULT_ROOM) return -1;
+    if (b.salaId === SYSTEM.DEFAULT_ROOM) return 1;
+    const createdA = a.createdAt ?? a.lastJoinedAt ?? 0;
+    const createdB = b.createdAt ?? b.lastJoinedAt ?? 0;
+    return createdA - createdB || a.salaId.localeCompare(b.salaId);
+  });
+}
 async function refreshContacts() { contacts = (await db.contactos.toArray()).sort((a, b) => b.ultimaVezVisto - a.ultimaVezVisto); }
 async function loadMessages(salaId: string) {
   const rows = await db.mensajes.where("salaId").equals(salaId).sortBy("timestamp");
@@ -152,9 +256,21 @@ function getProfileView(userId: string) {
     return { userId: selfUserId || profile.userId, nombre: profile.nombre, placa: profile.placa, avatarDataUrl: profile.avatarDataUrl, bannerDataUrl: profile.bannerDataUrl, bio: profile.bio, online: !!roomHandle };
   }
   const p = Array.from(peers.values()).find((x) => x.userId === userId);
-  if (p) return { userId: p.userId, nombre: p.nombre, placa: p.placa, avatarDataUrl: p.avatarDataUrl, bannerDataUrl: p.bannerDataUrl, bio: p.bio || "", online: true };
   const c = contacts.find((x) => x.userId === userId);
-  if (c) return { userId: c.userId, nombre: c.nombre, placa: c.placa, avatarDataUrl: c.avatarDataUrl, bannerDataUrl: c.bannerDataUrl, bio: c.bio || "", online: false };
+  if (p) {
+    return {
+      userId: p.userId,
+      nombre: pickName(p.nombre, c?.nombre),
+      placa: p.placa || c?.placa || p.userId.slice(0, 8),
+      avatarDataUrl: p.avatarDataUrl || c?.avatarDataUrl,
+      bannerDataUrl: p.bannerDataUrl || c?.bannerDataUrl,
+      bio: p.bio || c?.bio || "",
+      online: true,
+    };
+  }
+  if (c) {
+    return { userId: c.userId, nombre: pickName(c.nombre), placa: c.placa, avatarDataUrl: c.avatarDataUrl, bannerDataUrl: c.bannerDataUrl, bio: c.bio || "", online: false };
+  }
   return null;
 }
 
@@ -171,7 +287,9 @@ function renderProfileModal(): string {
       <div class="profile-body">
         <div class="profile-avatar">${avatarHTML(u.avatarDataUrl, u.nombre, "xl")}</div>
         <div class="profile-actions">
-          ${isSelf ? `<button class="btn btn-primary" data-action="settings" data-from-profile="1">Editar perfil</button>` : `<button class="btn btn-secondary" data-action="copy-placa" data-placa="${esc(u.placa)}">Copiar placa</button>`}
+          ${isSelf
+            ? `<button class="btn btn-primary" data-action="settings" data-from-profile="1">Editar perfil</button>`
+            : `<button class="btn btn-primary" data-action="dm" data-user-id="${esc(u.userId)}">Mensaje directo</button><button class="btn btn-secondary" data-action="copy-placa" data-placa="${esc(u.placa)}">Copiar placa</button>`}
           <button class="icon-btn" data-action="close-profile" title="Cerrar" style="font-size:18px">✕</button>
         </div>
         <h2 class="profile-name">${esc(u.nombre)} <span>#${esc(u.placa)}</span></h2>
@@ -206,6 +324,19 @@ function render() {
   const offlineContacts = contacts.filter((c) => c.userId !== selfUserId && !onlineIds.has(c.userId));
   const currentRoom = rooms.find((r) => r.salaId === currentRoomId);
 
+  const oldInput = document.querySelector<HTMLInputElement>("#msgInput");
+  const inputValue = oldInput?.value ?? "";
+  const inputFocused = !!oldInput && document.activeElement === oldInput;
+  const inputSelectionStart = oldInput?.selectionStart ?? null;
+  const inputSelectionEnd = oldInput?.selectionEnd ?? null;
+  const oldMessages = document.querySelector<HTMLElement>("#messages");
+  const wasNearBottom = !oldMessages || oldMessages.scrollHeight - oldMessages.scrollTop - oldMessages.clientHeight < 100;
+
+  const roomBadge = (salaId: string) => {
+    const count = unreadByRoom.get(salaId) || 0;
+    return `<span class="guild-badge" data-unread-room="${esc(salaId)}">${count > 99 ? "99+" : count > 0 ? String(count) : ""}</span>`;
+  };
+
   app.innerHTML = `
   <div class="layout">
     <nav class="guilds ${mobileNav ? "open" : ""}" aria-label="Salas">
@@ -215,8 +346,9 @@ function render() {
       </button>
       <div class="guild-sep"></div>
       ${rooms.map((r) => `
-        <button class="guild ${r.salaId === currentRoomId ? "active" : ""}" data-room="${esc(r.salaId)}" title="${esc(r.nombre || r.salaId)}">
-          ${esc(initials(r.nombre || r.salaId))}
+        <button class="guild ${r.salaId === currentRoomId ? "active" : ""} ${r.kind === "dm" ? "dm" : ""}" data-room="${esc(r.salaId)}" title="${esc(r.nombre || r.salaId)}">
+          ${r.kind === "dm" ? "@" : esc(initials(r.nombre || r.salaId))}
+          ${roomBadge(r.salaId)}
           <span class="tooltip">${esc(r.nombre || r.salaId)}</span>
         </button>`).join("")}
       <button class="guild add" data-action="join-dialog" title="Crear o unirse a una sala">+<span class="tooltip">Añadir una sala</span></button>
@@ -229,18 +361,23 @@ function render() {
       </div>
       <div class="sidebar-scroll">
         <div class="section-label"><span>Canales de texto</span></div>
-        <div class="channel active">
-          <span class="hash">#</span>
-          <span class="name">${esc(currentRoomId)}</span>
-        </div>
+        ${rooms.map((r) => {
+          const count = unreadByRoom.get(r.salaId) || 0;
+          return `
+          <div class="channel ${r.salaId === currentRoomId ? "active" : ""} ${r.kind === "dm" ? "dm" : ""}" data-room="${esc(r.salaId)}" role="button" tabindex="0">
+            <span class="hash">${r.kind === "dm" ? "@" : "#"}</span>
+            <span class="name">${esc(r.nombre || r.salaId)}</span>
+            <span class="unread-badge" data-unread-room="${esc(r.salaId)}">${count > 99 ? "99+" : count > 0 ? String(count) : ""}</span>
+            ${r.salaId !== SYSTEM.DEFAULT_ROOM ? `<button class="channel-del" data-delete-room="${esc(r.salaId)}" title="Eliminar sala">✕</button>` : ""}
+          </div>`;
+        }).join("")}
         <div class="section-label"><span>Información</span></div>
         <div style="padding:8px;color:var(--text-muted);font-size:13px;line-height:1.5">
           <div>Sala P2P: <span style="color:var(--text-normal)">${esc(currentRoomId)}</span></div>
           <div>Límite: ${currentRoom?.maxUsers || profile.configuracion.maxUsers} personas</div>
           <div>Conectados: ${peerList.length + (roomHandle ? 1 : 0)}</div>
-          <div style="margin-top:8px;color:var(--text-dim)">Los mensajes solo llegan a pares en línea. El historial queda en este dispositivo.</div>
+          <div style="margin-top:8px;color:var(--text-dim)">${currentRoom?.kind === "dm" ? "Los mensajes directos solo se entregan cuando ambos están conectados." : "Los mensajes solo llegan a pares en línea. El historial queda en este dispositivo."}</div>
         </div>
-        ${(() => { const base = currentRoomId.replace(/-\d+$/, ""); const related = rooms.filter(r => r.salaId === base || r.salaId.startsWith(base + "-")).slice(0,8); return related.length > 1 ? `<div class="section-label"><span>Salas relacionadas</span></div><div style="padding:0 8px 8px;display:flex;flex-direction:column;gap:4px">${related.map(r => `<button class="channel ${r.salaId===currentRoomId?"active":""}" data-room="${esc(r.salaId)}" style="width:100%;text-align:left"><span class="hash">#</span><span class="name">${esc(r.salaId)}</span></button>`).join("")}</div>` : ""; })()}
       </div>
       <div class="user-panel">
         <button class="avatar-btn" data-profile-id="${esc(selfUserId || profile.userId)}">${avatarHTML(profile.avatarDataUrl, profile.nombre)}</button>
@@ -255,10 +392,10 @@ function render() {
     <main class="main">
       <header class="chat-header">
         <button class="icon-btn mobile-toggle" data-action="mobile-nav" title="Menú">${menuIcon()}</button>
-        <span class="hash">#</span>
-        <span class="title">${esc(currentRoomId)}</span>
+        <span class="hash">${currentRoom?.kind === "dm" ? "@" : "#"}</span>
+        <span class="title">${esc(currentRoom?.nombre || currentRoomId)}</span>
         <div class="divider"></div>
-        <span class="topic">Sala P2P descentralizada · ${roomHandle ? "conectado" : "desconectado"}</span>
+        <span class="topic">${currentRoom?.kind === "dm" ? "Mensaje directo" : "Sala P2P descentralizada"} · ${roomHandle ? "conectado" : "desconectado"}</span>
         <div class="actions">
           <button class="icon-btn" data-action="copy-room" title="Copiar ID/enlace de sala">⎘</button>
           <button class="icon-btn mobile-toggle ${mobileMembers ? "active" : ""}" data-action="mobile-members" title="Miembros">${usersIcon()}</button>
@@ -269,8 +406,8 @@ function render() {
       <div class="messages" id="messages">
         ${messages.length === 0 ? `
           <div class="empty-state">
-            <h2>Bienvenido a #${esc(currentRoomId)}</h2>
-            <p>Este es el inicio de la sala <strong>#${esc(currentRoomId)}</strong>. Los mensajes se comparten por P2P con quienes estén conectados ahora.</p>
+            <h2>Bienvenido a ${currentRoom?.kind === "dm" ? "@" : "#"}${esc(currentRoom?.nombre || currentRoomId)}</h2>
+            <p>${currentRoom?.kind === "dm" ? "Este es el inicio de tu conversación directa. Solo se entrega cuando ambos están conectados." : `Este es el inicio de la sala <strong>#${esc(currentRoomId)}</strong>. Los mensajes se comparten por P2P con quienes estén conectados ahora.`}</p>
           </div>` : messages.map((m) => {
             const sep = newMsgSeparatorBeforeId && m.id === newMsgSeparatorBeforeId ? `<div class="msg-sep"><span>Nuevos mensajes</span></div>` : "";
             return sep + renderMsg(m);
@@ -281,7 +418,7 @@ function render() {
         ${renderTypingIndicator()}
         <div class="composer-inner">
           <button class="attach" data-action="join-dialog" title="Crear/unirse a sala">+</button>
-          <input id="msgInput" maxlength="${MAX_MSG_LEN}" placeholder="Enviar mensaje a #${esc(currentRoomId)}" ${roomHandle ? "" : "disabled"} autocomplete="off" />
+          <input id="msgInput" maxlength="${MAX_MSG_LEN}" placeholder="Enviar mensaje a ${currentRoom?.kind === "dm" ? "@" : "#"}${esc(currentRoom?.nombre || currentRoomId)}" ${roomHandle ? "" : "disabled"} autocomplete="off" />
           <div class="composer-actions">
             <button data-action="send" title="Enviar">➤</button>
           </div>
@@ -318,19 +455,55 @@ function render() {
   `;
 
   bindEvents();
-  scrollMessagesToBottom();
+
+  const newInput = document.querySelector<HTMLInputElement>("#msgInput");
+  if (newInput) {
+    if (inputValue) newInput.value = inputValue;
+    if (inputFocused) {
+      newInput.focus();
+      if (inputSelectionStart !== null && inputSelectionEnd !== null) {
+        try { newInput.setSelectionRange(inputSelectionStart, inputSelectionEnd); } catch { /* ignore */ }
+      }
+    }
+  }
+  if (wasNearBottom) scrollMessagesToBottom();
 }
 
 function formatMsgContent(text: string): string {
-  const escaped = esc(text);
-  return escaped.replace(/(^|[\s(])@([a-zA-Z0-9_-]{2,32})/g, (_match, pre, tag) => {
-    const t = String(tag).toLowerCase();
-    const found = (selfUserId && t === profile.placa.toLowerCase()) ? (selfUserId || profile.userId)
-      : contacts.find((c) => c.placa.toLowerCase() === t || c.nombre.toLowerCase() === t)?.userId
-      || Array.from(peers.values()).find((p) => p.placa.toLowerCase() === t || p.nombre.toLowerCase() === t)?.userId;
-    if (found) return `${pre}<span class="mention" data-profile-id="${esc(found)}">@${esc(tag)}</span>`;
-    return `${pre}<span class="mention">@${esc(tag)}</span>`;
-  });
+  const aliases = new Map<string, { userId: string; alias: string }>();
+  const addAliases = (userId: string, ...names: (string | undefined)[]) => {
+    if (!userId) return;
+    for (const name of names) {
+      const alias = String(name || "").trim();
+      if (alias.length < 2 || !hasRealName(alias)) continue;
+      const key = alias.toLowerCase();
+      if (!aliases.has(key)) aliases.set(key, { userId, alias });
+    }
+  };
+
+  addAliases(selfUserId || profile.userId, profile.placa, profile.nombre);
+  for (const peer of peers.values()) addAliases(peer.userId, peer.placa, peer.nombre);
+  for (const contact of contacts) addAliases(contact.userId, contact.placa, contact.nombre);
+
+  const ordered = Array.from(aliases.values()).sort((a, b) => b.alias.length - a.alias.length);
+  if (ordered.length === 0) return esc(text);
+
+  const pattern = new RegExp(`(^|[\\s(])@(${ordered.map((item) => escapeRegExp(item.alias)).join("|")})(?![\\w-])`, "gi");
+  let output = "";
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text))) {
+    const prefix = match[1] || "";
+    const alias = match[2];
+    const atIndex = match.index + prefix.length;
+    output += esc(text.slice(lastIndex, atIndex));
+    const entry = aliases.get(alias.toLowerCase());
+    output += `<span class="mention"${entry ? ` data-profile-id="${esc(entry.userId)}"` : ""}>@${esc(alias)}</span>`;
+    lastIndex = atIndex + 1 + alias.length;
+    pattern.lastIndex = lastIndex;
+  }
+  output += esc(text.slice(lastIndex));
+  return output;
 }
 
 function renderMsg(m: ChatMessage): string {
@@ -339,7 +512,7 @@ function renderMsg(m: ChatMessage): string {
   const uid = mine ? (selfUserId || profile.userId) : m.autorId;
   const peer = !mine ? Array.from(peers.values()).find((p) => p.userId === uid) : undefined;
   const contact = !mine ? contacts.find((c) => c.userId === uid) : undefined;
-  const name = mine ? profile.nombre : (peer?.nombre || contact?.nombre || m.autorNombre);
+  const name = mine ? profile.nombre : pickName(peer?.nombre, contact?.nombre, m.autorNombre);
   const av = mine ? profile.avatarDataUrl : (peer?.avatarDataUrl || contact?.avatarDataUrl);
   return `
     <div class="msg-group">
@@ -364,6 +537,7 @@ function renderSettings(): string {
           <button class="settings-nav-item ${settingsTab === "perfil" ? "active" : ""}" data-settings="perfil">Mi cuenta</button>
           <button class="settings-nav-item ${settingsTab === "voz" ? "active" : ""}" data-settings="voz">Voz y red</button>
           <button class="settings-nav-item ${settingsTab === "apariencia" ? "active" : ""}" data-settings="apariencia">Apariencia</button>
+          <button class="settings-nav-item ${settingsTab === "notificaciones" ? "active" : ""}" data-settings="notificaciones">Notificaciones</button>
           <button class="settings-nav-item ${settingsTab === "backup" ? "active" : ""}" data-settings="backup">Datos y backup</button>
           <div class="divider"></div>
           <button class="settings-nav-item danger" data-action="close-settings">Cerrar</button>
@@ -371,7 +545,7 @@ function renderSettings(): string {
       </nav>
       <div class="settings-content">
         <button class="settings-close" data-action="close-settings"><div class="x">✕</div><span>ESC</span></button>
-        ${settingsTab === "perfil" ? renderSettingsPerfil() : settingsTab === "voz" ? renderSettingsVoz() : settingsTab === "apariencia" ? renderSettingsApariencia() : renderSettingsBackup()}
+        ${settingsTab === "perfil" ? renderSettingsPerfil() : settingsTab === "voz" ? renderSettingsVoz() : settingsTab === "apariencia" ? renderSettingsApariencia() : settingsTab === "notificaciones" ? renderSettingsNotificaciones() : renderSettingsBackup()}
       </div>
     </div>
   </div>`;
@@ -470,6 +644,39 @@ function renderSettingsApariencia(): string {
   `;
 }
 
+function renderSettingsNotificaciones(): string {
+  const supported = "Notification" in window;
+  const permission = supported ? Notification.permission : "unsupported";
+  const status = permission === "granted"
+    ? "Activadas"
+    : permission === "denied"
+      ? "Bloqueadas por el navegador"
+      : permission === "default"
+        ? "Sin decidir"
+        : "No compatibles";
+  return `
+    <h2>Notificaciones</h2>
+    <div class="notice notice-info">
+      Kuraizu solo te avisa cuando te mencionan con <code>@${esc(profile.placa)}</code> o <code>@${esc(profile.nombre)}</code>, o cuando recibes un <strong>mensaje directo</strong>. No envía notificaciones por mensajes normales de sala.
+    </div>
+    <div class="field">
+      <label>Estado</label>
+      <div>${status}</div>
+      <div class="hint">Las notificaciones aparecen cuando la pestaña está en segundo plano o cuando el mensaje llega a otra sala.</div>
+    </div>
+    <div class="btn-row">
+      ${supported && permission !== "granted" ? `<button class="btn btn-primary" id="enableNotificationsBtn">Activar notificaciones</button>` : ""}
+      ${supported && permission === "granted" ? `<button class="btn btn-secondary" id="testNotificationBtn">Enviar prueba</button>` : ""}
+    </div>
+    ${!supported ? `<div class="notice notice-warning">Tu navegador no soporta notificaciones del sistema. Aun así verás los avisos dentro de Kuraizu cuando estés en otra sala.</div>` : ""}
+    <div class="divider"></div>
+    <div class="field">
+      <label>Cómo mencionar</label>
+      <div class="hint">Escribe <code>@${esc(profile.placa)}</code> o <code>@${esc(profile.nombre)}</code> en un mensaje. Las menciones se resaltan y, si la pestaña está en segundo plano, disparan una notificación.</div>
+    </div>
+  `;
+}
+
 function renderSettingsBackup(): string {
   return `
     <h2>Datos y backup</h2>
@@ -525,6 +732,27 @@ function bindEvents() {
   // guilds/rooms
   document.querySelectorAll<HTMLElement>("[data-room]").forEach((btn) => {
     btn.addEventListener("click", () => { const id = btn.getAttribute("data-room"); if (id) { mobileNav=false; mobileMembers=false; void joinSala(id); } });
+    btn.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      const id = btn.getAttribute("data-room");
+      if (id) { mobileNav = false; mobileMembers = false; void joinSala(id); }
+    });
+  });
+  document.querySelectorAll<HTMLElement>('[data-action="home"]').forEach((btn) => {
+    btn.addEventListener("click", () => {
+      mobileNav = false;
+      mobileMembers = false;
+      void joinSala(SYSTEM.DEFAULT_ROOM);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-delete-room]").forEach((btn) => {
+    btn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const id = btn.getAttribute("data-delete-room");
+      if (id) void deleteRoom(id);
+    });
   });
   document.querySelectorAll<HTMLElement>('[data-action="join-dialog"]').forEach((btn) => btn.addEventListener("click", () => { showJoinDialog = true; render(); setTimeout(()=>document.querySelector<HTMLInputElement>('#joinRoomInput')?.focus(),0); }));
   document.querySelectorAll<HTMLElement>('[data-action="close-join"]').forEach((btn) => btn.addEventListener("click", (e) => { if (e.target === e.currentTarget) { showJoinDialog = false; render(); } }));
@@ -562,7 +790,7 @@ function bindEvents() {
     await persistProfile();
     applyAppearance();
     log("Perfil guardado.");
-    if (roomHandle) await roomHandle.sendProfile();
+    for (const handle of roomHandles.values()) void handle.sendProfile().catch(() => {});
     render();
   }));
 
@@ -573,7 +801,7 @@ function bindEvents() {
     const dataUrl = await compressImage(file, 256, 256, 0.82);
     profile.avatarDataUrl = dataUrl;
     await persistProfile();
-    if (roomHandle) await roomHandle.sendProfile();
+    for (const handle of roomHandles.values()) void handle.sendProfile().catch(() => {});
     render();
   });
 
@@ -584,7 +812,7 @@ function bindEvents() {
     const dataUrl = await compressImage(file, 1200, 400, 0.8);
     profile.bannerDataUrl = dataUrl;
     await persistProfile();
-    if (roomHandle) await roomHandle.sendProfile();
+    for (const handle of roomHandles.values()) void handle.sendProfile().catch(() => {});
     render();
   });
 
@@ -651,6 +879,30 @@ function bindEvents() {
       try { await navigator.clipboard.writeText(url); log(`Enlace de sala copiado: ${url}`); } catch { log("No se pudo copiar el enlace de sala."); }
     });
   });
+  document.querySelectorAll<HTMLElement>('[data-action="dm"]').forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const userId = el.getAttribute("data-user-id");
+      if (userId) void openDmForUser(userId);
+    });
+  });
+
+  // notifications settings
+  document.querySelector<HTMLButtonElement>("#enableNotificationsBtn")?.addEventListener("click", async () => {
+    if (!("Notification" in window)) return;
+    try {
+      const permission = await Notification.requestPermission();
+      log(`Notificaciones: ${permission}`);
+    } catch (err) {
+      log(`No se pudo pedir permiso de notificaciones: ${String(err)}`);
+    }
+    render();
+  });
+  document.querySelector<HTMLButtonElement>("#testNotificationBtn")?.addEventListener("click", () => {
+    if (!("Notification" in window) || Notification.permission !== "granted") return;
+    try { new Notification("Kuraizu", { body: "Esta es una notificación de prueba.", icon: "/kuraizu.jpeg" }); } catch { /* ignore */ }
+  });
 
   // backup
   document.querySelector<HTMLButtonElement>("#exportBtn")?.addEventListener("click", async () => {
@@ -679,6 +931,15 @@ function bindEvents() {
       if (mobileNav || mobileMembers) { mobileNav = false; mobileMembers = false; render(); }
     }
   };
+
+  document.onvisibilitychange = () => {
+    if (document.hidden) return;
+    if (unreadByRoom.delete(currentRoomId)) {
+      updateUnreadBadges();
+      updateUnreadTitle();
+    }
+    scrollMessagesToBottom();
+  };
 }
 
 async function persistProfile() {
@@ -701,103 +962,192 @@ async function pruneRoomMessages(salaId: string, keep = 300) {
   if (ids.length) await db.mensajes.bulkDelete(ids);
 }
 
-async function addChatMessage(msg: ChatMessage) {
-  await db.mensajes.add(msg);
-  void pruneRoomMessages(msg.salaId).catch(() => {});
-  // upsert contact
-  if (msg.autorId && msg.autorId !== "system" && msg.autorId !== selfUserId) {
-    const prev = await db.contactos.get(msg.autorId);
-    await db.contactos.put({ userId: msg.autorId, nombre: msg.autorNombre, placa: msg.autorPlaca, avatarDataUrl: prev?.avatarDataUrl, bannerDataUrl: prev?.bannerDataUrl, bio: prev?.bio, ultimaVezVisto: Date.now() });
-    await refreshContacts();
+async function refreshDmRoomNames() {
+  let changed = false;
+  for (const room of rooms) {
+    if (room.kind !== "dm" || !room.dmPeerId) continue;
+    const peer = Array.from(peers.values()).find((item) => item.userId === room.dmPeerId)
+      || Array.from(peersByRoom.get(room.salaId)?.values() || []).find((item) => item.userId === room.dmPeerId);
+    const contact = contacts.find((item) => item.userId === room.dmPeerId);
+    const name = pickName(peer?.nombre, contact?.nombre);
+    if (name === "Anon") continue;
+    const nextName = `MD · ${name}`;
+    if (room.nombre !== nextName) {
+      room.nombre = nextName;
+      room.dmPeerNombre = name;
+      await db.salas.put(room);
+      changed = true;
+    }
   }
-  if (msg.salaId === currentRoomId) {
-    messages = [...messages, msg].slice(-200);
-    typingUsers.delete(msg.autorId);
-    await setMeta(`lastSeen:${currentRoomId}`, Date.now());
+  if (changed) {
+    await refreshRooms();
     render();
   }
 }
 
-async function joinSala(salaIdRaw: string, attempt = 0) {
-  const salaId = slugRoom(salaIdRaw);
-  if (!salaId) return;
-  if (roomHandle) { roomHandle.leave(); roomHandle = null; }
-  peers = new Map();
-  typingUsers = new Map();
-  currentRoomId = salaId;
-  await setMeta("lastRoom", salaId);
+async function upsertContactsFromPresence(peersMap: Map<string, PeerPresence>) {
+  for (const peer of peersMap.values()) {
+    const prev = await db.contactos.get(peer.userId);
+    await db.contactos.put({
+      userId: peer.userId,
+      nombre: pickName(peer.nombre, prev?.nombre),
+      placa: peer.placa || prev?.placa || peer.userId.slice(0, 8),
+      avatarDataUrl: peer.avatarDataUrl || prev?.avatarDataUrl,
+      bannerDataUrl: peer.bannerDataUrl || prev?.bannerDataUrl,
+      bio: peer.bio || prev?.bio || "",
+      ultimaVezVisto: Date.now(),
+    });
+  }
+  await refreshContacts();
+}
 
-  const existing = await db.salas.get(salaId);
-  const roomRec: RoomRecord = {
-    salaId,
-    nombre: existing?.nombre || salaId,
-    descripcion: existing?.descripcion || "Sala P2P",
-    maxUsers: profile.configuracion.maxUsers || 20,
-    lastJoinedAt: Date.now(),
-  };
-  await db.salas.put(roomRec);
-  await refreshRooms();
-  const lastSeen = (await getMeta<number>(`lastSeen:${salaId}`)) || 0;
-  await loadMessages(salaId);
-  const firstNew = messages.find((m) => m.timestamp > lastSeen && m.autorId !== selfUserId && m.autorId !== profile.userId);
-  newMsgSeparatorBeforeId = firstNew?.id ?? null;
-  render();
-  await setMeta(`lastSeen:${salaId}`, Date.now());
-  log(`Uniéndose a sala ${salaId}...`);
+async function addChatMessage(msg: ChatMessage) {
+  await db.mensajes.add(msg);
+  void pruneRoomMessages(msg.salaId).catch(() => {});
+  if (msg.autorId && msg.autorId !== "system" && msg.autorId !== selfUserId && msg.autorId !== profile.userId) {
+    const prev = await db.contactos.get(msg.autorId);
+    await db.contactos.put({
+      userId: msg.autorId,
+      nombre: pickName(msg.autorNombre, prev?.nombre),
+      placa: msg.autorPlaca || prev?.placa || msg.autorId.slice(0, 8),
+      avatarDataUrl: prev?.avatarDataUrl,
+      bannerDataUrl: prev?.bannerDataUrl,
+      bio: prev?.bio,
+      ultimaVezVisto: Date.now(),
+    });
+    await refreshContacts();
+    void refreshDmRoomNames().catch(() => {});
+  }
 
-  roomHandle = connectRoom(salaId, () => profile, identityKey, {
-    onSelf: (id) => {
-      void (async () => {
-        const nextId = String(id || "").trim();
-        if (!nextId) return;
-        const prevId = profile.userId;
-        selfUserId = nextId;
-        if (prevId !== nextId) {
-          const existing = await db.perfil.get(nextId);
-          if (existing) {
-            profile = normalizeProfile(existing, nextId);
-          } else {
-            profile = normalizeProfile({ ...profile, userId: nextId }, nextId);
-          }
-          await db.perfil.put(profile);
-          if (prevId && prevId !== nextId) await db.perfil.delete(prevId);
-          try { await saveStoredIdentity(identityKey as any, nextId); } catch {}
-        } else if (profile.userId !== nextId) {
-          profile.userId = nextId;
-          await persistProfile();
-        }
-        render();
-      })();
+  const isCurrent = msg.salaId === currentRoomId;
+  if (isCurrent) {
+    messages = [...messages, msg].slice(-200);
+    typingUsers.delete(msg.autorId);
+    await setMeta(`lastSeen:${currentRoomId}`, Date.now());
+  }
+  if (!msg.local && (!isCurrent || document.hidden)) {
+    unreadByRoom.set(msg.salaId, (unreadByRoom.get(msg.salaId) || 0) + 1);
+    updateUnreadBadges();
+    updateUnreadTitle();
+  }
+  if (isCurrent) render();
+}
+
+async function handleIncomingMessage(msg: ChatMessage) {
+  const mentioned = isMentioned(msg.contenido);
+  const dm = isDmRoom(msg.salaId);
+  await addChatMessage(msg);
+
+  if (!mentioned && !dm) return;
+  if (!document.hidden && msg.salaId === currentRoomId) return;
+
+  const title = dm
+    ? `Mensaje directo de ${pickName(msg.autorNombre, "Alguien")}`
+    : `${pickName(msg.autorNombre, "Alguien")} te mencionó`;
+  if (document.hidden) browserNotify(title, msg.contenido, msg.salaId);
+  else showToast(title, msg.contenido, msg.salaId);
+}
+
+async function handleSelfId(id: string) {
+  const nextId = String(id || "").trim();
+  if (!nextId || selfUpdateInProgress) return;
+  if (selfUserId === nextId && profile.userId === nextId) return;
+
+  selfUpdateInProgress = true;
+  try {
+    const prevId = profile.userId;
+    selfUserId = nextId;
+    if (prevId !== nextId) {
+      const existing = await db.perfil.get(nextId);
+      if (existing) {
+        profile = normalizeProfile({
+          ...existing,
+          nombre: hasRealName(existing.nombre) ? existing.nombre : (hasRealName(profile.nombre) ? profile.nombre : existing.nombre),
+          avatarDataUrl: existing.avatarDataUrl || profile.avatarDataUrl,
+          bannerDataUrl: existing.bannerDataUrl || profile.bannerDataUrl,
+          bio: existing.bio || profile.bio,
+        }, nextId);
+      } else {
+        profile = normalizeProfile({ ...profile, userId: nextId }, nextId);
+      }
+      await db.perfil.put(profile);
+      if (prevId && prevId !== nextId) await db.perfil.delete(prevId);
+      try { await saveStoredIdentity(identityKey as any, nextId); } catch { /* ignore */ }
+    } else if (profile.userId !== nextId) {
+      profile.userId = nextId;
+      await persistProfile();
+    }
+    applyAppearance();
+    render();
+  } finally {
+    selfUpdateInProgress = false;
+  }
+}
+
+function maybeSendDmInvites(peerId: string, peer: PeerPresence) {
+  if (!roomHandle) return;
+  for (const room of rooms) {
+    if (room.kind !== "dm" || room.dmPeerId !== peer.userId) continue;
+    const key = `${peerId}:${room.salaId}`;
+    if (Date.now() - (invitedAt.get(key) || 0) < 60_000) continue;
+    invitedAt.set(key, Date.now());
+    void roomHandle.sendDmInvite(peerId, room.salaId, {
+      userId: selfUserId || profile.userId,
+      nombre: profile.nombre,
+      placa: profile.placa,
+    }).catch(() => {});
+  }
+}
+
+function connectToRoom(salaId: string, overflowAttempt = 0): RoomHandle {
+  const existing = roomHandles.get(salaId);
+  if (existing) return existing;
+
+  const handle = connectRoom(salaId, () => profile, identityKey, {
+    onSelf: (id) => { void handleSelfId(id); },
+    onPeerJoin: (peerId) => {
+      if (salaId === currentRoomId) log(`Peer conectado: ${peerId.slice(0, 8)}...`);
     },
-    onPeerJoin: (peerId) => log(`Peer conectado: ${peerId.slice(0, 8)}...`),
-    onPeerLeave: (peerId) => log(`Peer desconectado: ${peerId.slice(0, 8)}...`),
+    onPeerLeave: (peerId) => {
+      if (salaId === currentRoomId) log(`Peer desconectado: ${peerId.slice(0, 8)}...`);
+    },
     onTyping: (userId, nombre) => {
-      if (!userId || userId === selfUserId) return;
+      if (salaId !== currentRoomId || !userId || userId === selfUserId) return;
       typingUsers.set(userId, { nombre, until: Date.now() + 2500 });
       render();
       setTimeout(() => {
-        const t = typingUsers.get(userId);
-        if (t && t.until <= Date.now()) { typingUsers.delete(userId); render(); }
+        const entry = typingUsers.get(userId);
+        if (entry && entry.until <= Date.now()) { typingUsers.delete(userId); render(); }
       }, 2600);
     },
-    onPresence: (p) => {
-      peers = p;
-      // update contacts from presence
-      for (const peer of p.values()) {
-        void db.contactos.put({ userId: peer.userId, nombre: peer.nombre, placa: peer.placa, avatarDataUrl: peer.avatarDataUrl, bannerDataUrl: peer.bannerDataUrl, bio: peer.bio, ultimaVezVisto: Date.now() });
+    onPresence: (presence) => {
+      peersByRoom.set(salaId, presence);
+      if (salaId === currentRoomId) {
+        peers = presence;
+        render();
+        for (const [peerId, peer] of presence) maybeSendDmInvites(peerId, peer);
       }
-      void refreshContacts().then(() => render());
+      void upsertContactsFromPresence(presence)
+        .then(() => refreshDmRoomNames())
+        .then(() => { if (salaId === currentRoomId) render(); })
+        .catch(() => {});
     },
-    onMessage: (msg) => { void addChatMessage(msg); },
+    onMessage: (msg) => { void handleIncomingMessage({ ...msg, salaId }); },
+    onDmInvite: (invite) => { void handleDmInvite(invite); },
     onRoomFull: () => {
       log(`Sala llena: ${salaId}`);
-      roomHandle?.leave();
+      const fullHandle = roomHandles.get(salaId);
+      fullHandle?.leave();
+      roomHandles.delete(salaId);
+      peersByRoom.delete(salaId);
+      if (salaId !== currentRoomId) return;
+
       roomHandle = null;
       peers = new Map();
       const next = nextOverflowRoom(salaId);
-      if (attempt < 10) {
+      if (overflowAttempt < 10) {
         void addSystemMessage(salaId, `La sala está llena. Moviéndote a #${next}...`);
-        setTimeout(() => { void joinSala(next, attempt + 1); }, 250);
+        setTimeout(() => { void joinSala(next, overflowAttempt + 1); }, 250);
       } else {
         void addSystemMessage(salaId, "La sala está llena y no se encontró una sala disponible. Intenta más tarde.");
       }
@@ -806,8 +1156,169 @@ async function joinSala(salaIdRaw: string, attempt = 0) {
     onError: (err) => { log(`Error sala: ${String((err as any)?.code || err)}`); },
   });
 
-  setTimeout(() => { void roomHandle?.sendProfile(); }, 600);
-  await addSystemMessage(salaId, `Te uniste a #${salaId}.`);
+  roomHandles.set(salaId, handle);
+  return handle;
+}
+
+async function joinSala(salaIdRaw: string, attempt = 0) {
+  const salaId = slugRoom(salaIdRaw);
+  if (!salaId) return;
+
+  const seq = ++joinSeq;
+  currentRoomId = salaId;
+  unreadByRoom.delete(salaId);
+  updateUnreadBadges();
+  updateUnreadTitle();
+  typingUsers = new Map();
+  await setMeta("lastRoom", salaId);
+
+  const existing = await db.salas.get(salaId);
+  const isDm = existing?.kind === "dm" || salaId.startsWith("md-");
+  const roomRec: RoomRecord = {
+    salaId,
+    nombre: existing?.nombre || (isDm ? "Mensaje directo" : salaId),
+    descripcion: existing?.descripcion || (isDm ? "Mensaje directo" : "Sala P2P"),
+    maxUsers: profile.configuracion.maxUsers || 20,
+    lastJoinedAt: Date.now(),
+    createdAt: existing?.createdAt ?? existing?.lastJoinedAt ?? Date.now(),
+    kind: isDm ? "dm" : "normal",
+    dmPeerId: existing?.dmPeerId,
+    dmPeerNombre: existing?.dmPeerNombre,
+  };
+  await db.salas.put(roomRec);
+  await refreshRooms();
+  if (seq !== joinSeq) return;
+
+  const lastSeen = (await getMeta<number>(`lastSeen:${salaId}`)) || 0;
+  await loadMessages(salaId);
+  if (seq !== joinSeq) return;
+
+  const firstNew = messages.find((m) => m.timestamp > lastSeen && m.autorId !== selfUserId && m.autorId !== profile.userId);
+  newMsgSeparatorBeforeId = firstNew?.id ?? null;
+  peers = peersByRoom.get(salaId) || new Map();
+  roomHandle = roomHandles.get(salaId) || connectToRoom(salaId, attempt);
+  render();
+  await setMeta(`lastSeen:${salaId}`, Date.now());
+  log(`Uniéndose a sala ${salaId}...`);
+
+  // Keep DM rooms connected in the background; normal rooms are left behind.
+  for (const [id, handle] of Array.from(roomHandles.entries())) {
+    if (id === salaId) continue;
+    const rec = rooms.find((room) => room.salaId === id);
+    if (rec?.kind === "dm") continue;
+    handle.leave();
+    roomHandles.delete(id);
+    peersByRoom.delete(id);
+    for (const key of Array.from(invitedAt.keys())) {
+      if (key.endsWith(`:${id}`)) invitedAt.delete(key);
+    }
+  }
+
+  setTimeout(() => { void roomHandle?.sendProfile().catch(() => {}); }, 400);
+  await addSystemMessage(salaId, `Te uniste a ${isDm ? "@" : "#"}${roomRec.nombre || salaId}.`);
+}
+
+async function connectBackgroundDmRooms() {
+  await refreshRooms();
+  const dmRooms = rooms
+    .filter((room) => room.kind === "dm" && room.salaId !== currentRoomId && !roomHandles.has(room.salaId))
+    .slice(-20);
+  for (const room of dmRooms) connectToRoom(room.salaId);
+}
+
+async function handleDmInvite(invite: { roomId: string; userId: string; nombre: string; placa: string }) {
+  const roomId = slugRoom(invite.roomId);
+  if (!roomId.startsWith("md-")) return;
+
+  const existing = await db.salas.get(roomId);
+  const otherName = pickName(invite.nombre);
+  const roomRec: RoomRecord = {
+    salaId: roomId,
+    nombre: `MD · ${otherName === "Anon" ? (invite.placa || "usuario") : otherName}`,
+    descripcion: "Mensaje directo",
+    maxUsers: profile.configuracion.maxUsers || 20,
+    lastJoinedAt: existing?.lastJoinedAt ?? Date.now(),
+    createdAt: existing?.createdAt ?? existing?.lastJoinedAt ?? Date.now(),
+    kind: "dm",
+    dmPeerId: existing?.dmPeerId || invite.userId,
+    dmPeerNombre: existing?.dmPeerNombre || (otherName === "Anon" ? undefined : otherName),
+  };
+  const changed = !existing || existing.nombre !== roomRec.nombre;
+  await db.salas.put(roomRec);
+  await refreshRooms();
+  if (!roomHandles.has(roomId) && roomId !== currentRoomId) connectToRoom(roomId);
+  if (changed) render();
+  if (!existing) log(`Invitación a mensaje directo: ${roomRec.nombre}`);
+}
+
+async function openDmForUser(userId: string) {
+  const user = getProfileView(userId);
+  if (!user || user.userId === (selfUserId || profile.userId)) return;
+
+  const myPlaca = profile.placa || (selfUserId || profile.userId).slice(0, 8);
+  const otherPlaca = user.placa || user.userId.slice(0, 8);
+  const roomId = dmRoomId(myPlaca, otherPlaca);
+  const existing = await db.salas.get(roomId);
+  const roomRec: RoomRecord = {
+    salaId: roomId,
+    nombre: `MD · ${pickName(user.nombre, otherPlaca)}`,
+    descripcion: "Mensaje directo",
+    maxUsers: profile.configuracion.maxUsers || 20,
+    lastJoinedAt: Date.now(),
+    createdAt: existing?.createdAt ?? existing?.lastJoinedAt ?? Date.now(),
+    kind: "dm",
+    dmPeerId: user.userId,
+    dmPeerNombre: user.nombre,
+  };
+  await db.salas.put(roomRec);
+  await refreshRooms();
+
+  const peerEntry = Array.from(peers.entries()).find(([, presence]) => presence.userId === user.userId);
+  if (peerEntry && roomHandle) {
+    try {
+      await roomHandle.sendDmInvite(peerEntry[0], roomId, {
+        userId: selfUserId || profile.userId,
+        nombre: profile.nombre,
+        placa: profile.placa,
+      });
+    } catch { /* ignore */ }
+  }
+
+  profileModalUserId = null;
+  await joinSala(roomId);
+}
+
+async function deleteRoom(salaId: string) {
+  if (salaId === SYSTEM.DEFAULT_ROOM) return;
+  const room = rooms.find((item) => item.salaId === salaId);
+  if (!room) return;
+  const label = room.nombre || salaId;
+  if (!confirm(`¿Eliminar "${label}" de este dispositivo? Se borrará también su historial local.`)) return;
+
+  const handle = roomHandles.get(salaId);
+  if (handle) {
+    handle.leave();
+    roomHandles.delete(salaId);
+    peersByRoom.delete(salaId);
+  }
+  await db.salas.delete(salaId);
+  await db.mensajes.where("salaId").equals(salaId).delete();
+  unreadByRoom.delete(salaId);
+  await refreshRooms();
+  for (const key of Array.from(invitedAt.keys())) {
+    if (key.endsWith(`:${salaId}`)) invitedAt.delete(key);
+  }
+
+  if (currentRoomId === salaId) {
+    roomHandle = null;
+    peers = new Map();
+    await joinSala(SYSTEM.DEFAULT_ROOM);
+  } else {
+    render();
+  }
+  updateUnreadBadges();
+  updateUnreadTitle();
+  log(`Sala eliminada: ${salaId}`);
 }
 
 async function sendFromInput() {
@@ -866,30 +1377,66 @@ async function requestPersistence() {
   }
 }
 
+async function cleanupLegacySalaRoom() {
+  if (await getMeta<boolean>("cleanup:legacy-sala")) return;
+  const legacy = await db.salas.get("sala");
+  if (legacy) {
+    const rows = await db.mensajes.where("salaId").equals("sala").toArray();
+    const hasChat = rows.some((message) => message.tipo !== "sistema" && message.autorId !== "system");
+    if (!hasChat) {
+      await db.salas.delete("sala");
+      await db.mensajes.where("salaId").equals("sala").delete();
+      if ((await getMeta<string>("lastRoom")) === "sala") await setMeta("lastRoom", SYSTEM.DEFAULT_ROOM);
+      log("Sala duplicada 'sala' eliminada automáticamente.");
+    }
+  }
+  await setMeta("cleanup:legacy-sala", true);
+}
+
 async function boot() {
   app.innerHTML = `<div style="height:100vh;display:flex;align-items:center;justify-content:center;background:#313338;color:#dbdee1;font-family:system-ui">Cargando Kuraizu...</div>`;
   await ensureDefaultRoom();
+  await cleanupLegacySalaRoom();
   const { identity, stored } = await ensureIdentity();
   identityKey = identity;
-  selfUserId = stored.userId;
+  selfUserId = stored.userId || identity.userId || "";
   if (!selfUserId) {
     const all = await db.perfil.toArray();
     const best = all.sort((a, b) => Date.parse(b.updatedAt || "") - Date.parse(a.updatedAt || ""))[0];
     if (best?.userId) selfUserId = best.userId;
   }
   profile = normalizeProfile(await ensureDefaultProfile(selfUserId), selfUserId);
+  if (!hasRealName(profile.nombre)) {
+    const all = await db.perfil.toArray();
+    const best = all
+      .filter((item) => item.userId !== profile.userId && hasRealName(item.nombre))
+      .sort((a, b) => Date.parse(b.updatedAt || "") - Date.parse(a.updatedAt || ""))[0];
+    if (best) {
+      profile = normalizeProfile({
+        ...profile,
+        nombre: best.nombre,
+        avatarDataUrl: profile.avatarDataUrl || best.avatarDataUrl,
+        bannerDataUrl: profile.bannerDataUrl || best.bannerDataUrl,
+        bio: profile.bio || best.bio,
+      }, selfUserId);
+    }
+  }
   await persistProfile();
   applyAppearance();
   await refreshRooms();
   await refreshContacts();
-  const roomParam = slugRoom(new URLSearchParams(location.search).get("room") || "");
+
+  const rawRoom = (new URLSearchParams(location.search).get("room") || "").trim();
+  const roomParam = rawRoom ? slugRoom(rawRoom) : "";
   const lastRoom = await getMeta<string>("lastRoom");
-  currentRoomId = roomParam || slugRoom(lastRoom || profile.configuracion.defaultRoom || "sala-general");
+  const lastRoomSlug = lastRoom ? slugRoom(lastRoom) : "";
+  currentRoomId = roomParam || lastRoomSlug || slugRoom(profile.configuracion.defaultRoom) || SYSTEM.DEFAULT_ROOM;
   await loadMessages(currentRoomId);
   render();
   await requestPersistence();
   log(`Identidad lista: ${selfUserId.slice(0, 12)}...`);
   await joinSala(currentRoomId);
+  await connectBackgroundDmRooms();
 }
 
 boot().catch((err) => {

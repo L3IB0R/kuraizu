@@ -112,12 +112,32 @@ textarea { resize: none; }
 .channel {
   display: flex; align-items: center; gap: 6px; padding: 6px 8px; margin: 1px 0;
   border-radius: 4px; color: var(--text-muted); cursor: pointer; font-weight: 500;
+  position: relative;
 }
 .channel:hover { background: var(--bg-mod-subtle); color: var(--text-normal); }
 .channel.active { background: var(--bg-mod-strong); color: #fff; }
 .channel .hash { font-size: 20px; color: var(--text-dim); width: 20px; text-align: center; flex-shrink: 0; }
 .channel.active .hash { color: var(--text-muted); }
+.channel.dm .hash { color: var(--accent); }
 .channel .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.channel-del {
+  width: 22px; height: 22px; border-radius: 4px; color: var(--text-muted);
+  display: flex; align-items: center; justify-content: center; opacity: 0;
+  flex-shrink: 0; font-size: 12px; transition: opacity .12s, background .12s, color .12s;
+}
+.channel:hover .channel-del, .channel.active .channel-del { opacity: 1; }
+.channel-del:hover { background: rgba(218,55,60,.18); color: var(--danger); }
+.unread-badge, .guild-badge {
+  min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px;
+  background: var(--danger); color: #fff; font-size: 11px; font-weight: 700;
+  display: inline-flex; align-items: center; justify-content: center; line-height: 1;
+}
+.unread-badge:empty, .guild-badge:empty { display: none; }
+.guild-badge {
+  position: absolute; top: -2px; right: -2px;
+  border: 2px solid var(--bg-tertiary); pointer-events: none;
+}
+.guild.dm { font-size: 20px; }
 
 /* User panel */
 .user-panel {
@@ -429,3 +449,25 @@ textarea { resize: none; }
 .msg-sep::before, .msg-sep::after { content:""; flex:1; height:1px; background: rgba(218,55,60,.45); }
 .msg-sep span { white-space: nowrap; }
 .msg-content .mention { color: var(--text-link); background: rgba(88,101,242,.15); padding: 0 2px; border-radius: 3px; cursor: pointer; }
+
+/* In-app notification toast */
+.kz-toast {
+  position: fixed; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  z-index: 3000; max-width: min(360px, calc(100vw - 32px));
+  background: var(--bg-floating); color: var(--text-normal);
+  border: 1px solid var(--border); border-radius: var(--radius);
+  box-shadow: var(--shadow); padding: 12px 14px;
+  display: flex; flex-direction: column; gap: 4px; text-align: left;
+  cursor: pointer; animation: kz-toast-in .2s ease-out;
+}
+.kz-toast strong { color: var(--header); font-size: 14px; }
+.kz-toast span {
+  color: var(--text-muted); font-size: 13px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+@keyframes kz-toast-in {
+  from { transform: translateY(8px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+:root.reduce-motion .kz-toast { animation: none; }
+:root[data-theme="custom"] .kz-toast { background: rgba(14, 14, 18, 0.92); backdrop-filter: blur(10px); }

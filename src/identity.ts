@@ -26,7 +26,7 @@ export async function loadStoredIdentity(): Promise<StoredIdentity | undefined> 
 export async function saveStoredIdentity(identity: UserIdentity, userId?: string): Promise<StoredIdentity> {
   const exported = exportUserIdentity(identity);
   const privateKey = typeof exported === "string" ? exported : JSON.stringify(exported);
-  const stored: StoredIdentity = { privateKey, userId: userId || "" };
+  const stored: StoredIdentity = { privateKey, userId: userId || identity.userId || "" };
   await setMeta(IDENTITY_META_KEY, stored);
   return stored;
 }

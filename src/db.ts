@@ -77,6 +77,7 @@ export async function ensureDefaultProfile(userId: string): Promise<Profile> {
 }
 
 export async function ensureDefaultRoom(): Promise<void> {
+  const now = Date.now();
   const existing = await db.salas.get("sala-general");
   if (!existing) {
     await db.salas.put({
@@ -84,7 +85,15 @@ export async function ensureDefaultRoom(): Promise<void> {
       nombre: "Sala General",
       descripcion: "Punto de encuentro inicial",
       maxUsers: 20,
-      lastJoinedAt: Date.now(),
+      lastJoinedAt: now,
+      createdAt: now,
+      kind: "normal",
+    });
+  } else if (!existing.createdAt || !existing.kind) {
+    await db.salas.put({
+      ...existing,
+      createdAt: existing.createdAt ?? existing.lastJoinedAt ?? now,
+      kind: existing.kind ?? "normal",
     });
   }
 }

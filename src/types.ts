@@ -49,6 +49,10 @@ export interface RoomRecord {
   descripcion: string;
   maxUsers: number;
   lastJoinedAt: number;
+  createdAt?: number;
+  kind?: "normal" | "dm";
+  dmPeerId?: string;
+  dmPeerNombre?: string;
 }
 
 export interface BackupPackage {

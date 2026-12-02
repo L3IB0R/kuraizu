@@ -8,7 +8,15 @@ export interface RoomHandle {
   sendMessage: (text: string) => Promise<void>;
   sendProfile: () => Promise<void>;
   sendTyping: () => Promise<void>;
+  sendDmInvite: (targetPeerId: string, roomId: string, from: { userId: string; nombre: string; placa: string }) => Promise<void>;
   leave: () => void;
+}
+
+export interface DmInvite {
+  roomId: string;
+  userId: string;
+  nombre: string;
+  placa: string;
 }
 
 export interface RoomCallbacks {
@@ -20,6 +28,7 @@ export interface RoomCallbacks {
   onRoomFull: () => void;
   onError: (err: unknown) => void;
   onSelf: (userId: string) => void;
+  onDmInvite: (invite: DmInvite) => void;
 }
 
 type ProfileMsg = {
@@ -40,6 +49,18 @@ type ChatMsg = {
   timestamp: number;
   tipo: "texto";
 };
+
+type DmInviteMsg = {
+  roomId: string;
+  userId: string;
+  nombre: string;
+  placa: string;
+};
+
+function hasRealName(name?: string): boolean {
+  const value = String(name || "").trim();
+  return !!value && value.toLowerCase() !== "anon";
+}
 
 export function connectRoom(
   salaId: string,
@@ -76,6 +97,7 @@ export function connectRoom(
   const profileAction = room.makeAction<ProfileMsg>("perfil");
   const chatAction = room.makeAction<ChatMsg>("mensaje");
   const typingAction = room.makeAction<{ userId: string; nombre: string; typing: boolean }>("typing");
+  const dmInviteAction = room.makeAction<DmInviteMsg>("invitacion-md");
 
   const myPresence = (): ProfileMsg => {
     const p = getProfile();
@@ -93,15 +115,24 @@ export function connectRoom(
 
   profileAction.onMessage((data: ProfileMsg, ctx: any) => {
     const peerId = String(ctx?.peerId || ctx?.userId || "");
-    const userId = String(ctx?.userId || data?.userId || peerId);
-    if (!data?.userId && !userId) return;
-    peers.set(peerId || userId, {
-      userId: data.userId || userId,
-      nombre: data.nombre || "Anon",
-      placa: data.placa || (data.userId || userId).slice(0, 8),
-      avatarDataUrl: data.avatarDataUrl,
-      bannerDataUrl: data.bannerDataUrl,
-      bio: data.bio || "",
+    const userId = String(data?.userId || ctx?.userId || peerId);
+    if (!userId) return;
+    const key = peerId || userId;
+    const prev = peers.get(key) || peers.get(userId) || Array.from(peers.values()).find((p) => p.userId === userId);
+    const nombre = hasRealName(data?.nombre)
+      ? String(data.nombre)
+      : (prev && hasRealName(prev.nombre) ? prev.nombre : "Anon");
+    // Remove stale duplicates if the same user was stored under another key.
+    for (const [k, value] of peers) {
+      if (k !== key && value.userId === userId) peers.delete(k);
+    }
+    peers.set(key, {
+      userId,
+      nombre,
+      placa: data.placa || prev?.placa || userId.slice(0, 8),
+      avatarDataUrl: data.avatarDataUrl || prev?.avatarDataUrl,
+      bannerDataUrl: data.bannerDataUrl || prev?.bannerDataUrl,
+      bio: data.bio || prev?.bio || "",
       online: true,
     });
     emitPresence();
@@ -110,16 +141,28 @@ export function connectRoom(
   chatAction.onMessage((data: ChatMsg, ctx: any) => {
     if (!data?.contenido) return;
     const peerId = String(ctx?.peerId || ctx?.userId || "");
-    const p = peers.get(peerId) || peers.get(String(ctx?.userId || ""));
+    const ctxUserId = String(ctx?.userId || "");
+    const p = peers.get(peerId) || peers.get(ctxUserId) || Array.from(peers.values()).find((item) => item.userId === ctxUserId);
     callbacks.onMessage({
       salaId: data.salaId || salaId,
-      autorId: data.autorId || p?.userId || String(ctx?.userId || peerId),
-      autorNombre: data.autorNombre || p?.nombre || "Anon",
-      autorPlaca: data.autorPlaca || p?.placa || String(ctx?.userId || peerId).slice(0, 8),
+      autorId: data.autorId || p?.userId || ctxUserId || peerId,
+      autorNombre: hasRealName(data.autorNombre) ? data.autorNombre : (p?.nombre || data.autorNombre || "Anon"),
+      autorPlaca: data.autorPlaca || p?.placa || (ctxUserId || peerId).slice(0, 8),
       contenido: String(data.contenido).slice(0, 2000),
       timestamp: data.timestamp || Date.now(),
       tipo: "texto",
       local: false,
+    });
+  });
+
+  dmInviteAction.onMessage((data: DmInviteMsg, ctx: any) => {
+    const roomId = String(data?.roomId || "").trim();
+    if (!roomId.startsWith("md-") || roomId.length > 80) return;
+    callbacks.onDmInvite({
+      roomId,
+      userId: String(data.userId || ctx?.userId || ""),
+      nombre: String(data.nombre || "").slice(0, 40),
+      placa: String(data.placa || "").slice(0, 40),
     });
   });
 
@@ -185,12 +228,22 @@ export function connectRoom(
     await typingAction.send({ userId: p.userId, nombre: p.nombre, typing: true });
   };
 
+  const sendDmInvite = async (targetPeerId: string, roomId: string, from: { userId: string; nombre: string; placa: string }) => {
+    await dmInviteAction.send({
+      roomId,
+      userId: from.userId,
+      nombre: from.nombre,
+      placa: from.placa,
+    }, { target: targetPeerId });
+  };
+
   return {
     room,
     salaId,
     sendMessage,
     sendProfile,
     sendTyping,
+    sendDmInvite,
     leave: () => {
       try { void room.leave(); } catch { /* ignore */ }
     },
