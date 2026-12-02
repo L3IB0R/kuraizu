@@ -221,6 +221,16 @@ function fmtDate(ts: number): string {
   return d.toLocaleDateString([], { day: "2-digit", month: "2-digit", year: "numeric" }) + " " + fmtTime(ts);
 }
 
+function fmtMessageDate(ts: number): string {
+  if (window.matchMedia("(max-width: 760px)").matches) {
+    const d = new Date(ts);
+    const now = new Date();
+    if (d.toDateString() === now.toDateString()) return fmtTime(ts);
+    return d.toLocaleDateString([], { day: "2-digit", month: "2-digit" }) + " " + fmtTime(ts);
+  }
+  return fmtDate(ts);
+}
+
 async function refreshRooms() {
   rooms = (await db.salas.toArray()).sort((a, b) => {
     if (a.salaId === SYSTEM.DEFAULT_ROOM) return -1;
@@ -357,7 +367,10 @@ function render() {
     <aside class="sidebar ${mobileNav ? "open" : ""}">
       <div class="sidebar-header" data-action="room-menu">
         <span>${esc(currentRoom?.nombre || currentRoomId)}</span>
-        <span style="color:var(--text-muted)">⌄</span>
+        <span class="sidebar-header-actions">
+          <span style="color:var(--text-muted)">⌄</span>
+          <button class="icon-btn mobile-toggle" data-action="close-mobile" title="Cerrar menú" aria-label="Cerrar menú">✕</button>
+        </span>
       </div>
       <div class="sidebar-scroll">
         <div class="section-label"><span>Canales de texto</span></div>
@@ -428,7 +441,7 @@ function render() {
     </main>
 
     <aside class="members ${mobileMembers ? "open" : ""}">
-      <div class="members-header">En línea — ${peerList.length + (roomHandle ? 1 : 0)}</div>
+      <div class="members-header">En línea — ${peerList.length + (roomHandle ? 1 : 0)}<button class="icon-btn mobile-toggle" data-action="close-mobile" title="Cerrar miembros" aria-label="Cerrar miembros">✕</button></div>
       <div class="members-list">
         <button class="member online" data-profile-id="${esc(selfUserId || profile.userId)}">
           <div class="status-dot">${avatarHTML(profile.avatarDataUrl, profile.nombre)}</div>
@@ -520,7 +533,7 @@ function renderMsg(m: ChatMessage): string {
       <div class="msg-body">
         <div class="msg-head">
           <button class="msg-author" data-profile-id="${esc(uid)}" style="${mine ? "color:#c9cdfb" : ""}">${esc(name)}</button>
-          <span class="msg-time">${fmtDate(m.timestamp)}</span>
+          <span class="msg-time">${fmtMessageDate(m.timestamp)}</span>
         </div>
         <div class="msg-content">${formatMsgContent(m.contenido)}</div>
       </div>
